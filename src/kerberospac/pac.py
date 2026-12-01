@@ -55,7 +55,7 @@ def parse_pac(data):
     if len(raw) < 12:
         raise _bad("header", "pac header is truncated")
     count, version = struct.unpack_from("<II", raw, 0)
-    if not isinstance(version, int):
+    if version != VERSION:
         raise _bad("header", "unsupported pac version")
     if count < MIN_BUFFERS or count > MAX_BUFFERS:
         raise _bad("header", "buffer count is out of range")
@@ -63,12 +63,27 @@ def parse_pac(data):
     if len(raw) < table_end:
         raise _bad("header", "buffer table is truncated")
     buffers = []
+    seen_types = set()
+    previous_offset = None
+    previous_end = None
     for index in range(count):
         kind, size, offset = struct.unpack_from("<IIQ", raw, 12 + index * 16)
         if size == 0:
             raise _bad("buffers", "buffer is empty")
         if offset % _ALIGN:
             raise _bad("buffers", "buffer is not aligned")
+        end = offset + size
+        if offset < table_end or end > len(raw):
+            raise _bad("buffers", "buffer is out of bounds")
+        if kind in seen_types:
+            raise _bad("buffers", "buffer type is duplicated")
+        if previous_offset is not None and offset <= previous_offset:
+            raise _bad("buffers", "buffers are not ordered by offset")
+        if previous_end is not None and offset < previous_end:
+            raise _bad("buffers", "buffers overlap")
+        seen_types.add(kind)
+        previous_offset = offset
+        previous_end = end
         buffers.append({"type": kind, "size": size, "offset": offset})
     return {"version": version, "buffers": buffers, "data": raw}
 
@@ -94,7 +109,7 @@ def parse_client_info(blob):
     length = struct.unpack_from("<H", raw, 8)[0]
     if length % 2:
         raise _bad("client-info", "name length must be even")
-    if 10 + length > len(raw):
+    if 10 + length != len(raw):
         raise _bad("client-info", "name length does not match the buffer")
     try:
         name = raw[10 : 10 + length].decode("utf-16-le")
@@ -117,7 +132,7 @@ def parse_upn_dns_info(blob):
     ):
         if length % 2:
             raise _bad("upn", f"{label} length must be even")
-        if offset < 12:
+        if offset < 12 or offset + length > len(raw):
             raise _bad("upn", f"{label} is out of bounds")
     try:
         upn = raw[upn_offset : upn_offset + upn_length].decode("utf-16-le")
@@ -137,9 +152,9 @@ def parse_signature(blob):
     kind = struct.unpack_from("<I", raw, 0)[0]
     if kind not in _CHECKSUM_LENGTHS:
         raise _bad("signature", "unsupported checksum type")
-    signature = raw[4:]
-    if not signature:
+    if len(raw) != 4 + _CHECKSUM_LENGTHS[kind]:
         raise _bad("signature", "checksum length does not match its type")
+    signature = raw[4:]
     return {"type": kind, "signature": signature}
 
 
@@ -159,8 +174,8 @@ def verify_pac(pac, policy=None):
     if not isinstance(parsed, dict):
         return _fail("header", "malformed")
     kinds = {buffer["type"] for buffer in parsed.get("buffers", [])}
-    if KIND_LOGON_NAME not in kinds:
-        return _fail("client-info", "missing")
+    if KIND_SERVER_CHECKSUM not in kinds:
+        return _fail("signature", "server-signature-missing")
     if KIND_PRIVSVR_CHECKSUM not in kinds:
         return _fail("signature", "kdc-signature-missing")
     try:
@@ -170,15 +185,22 @@ def verify_pac(pac, policy=None):
         return _fail("signature", getattr(exc, "reason", "malformed"))
     if server["type"] == kdc["type"]:
         return _fail("signature", "checksum types must differ")
+    if KIND_LOGON_NAME not in kinds:
+        return _fail("client-info", "missing")
+    try:
+        info = parse_client_info(_payload(parsed, KIND_LOGON_NAME))
+    except ValueError as exc:
+        return _fail(getattr(exc, "stage", "client-info"), getattr(exc, "reason", "malformed"))
+    if not info["name"]:
+        return _fail("client-info", "name is empty")
     if KIND_UPN_DNS_INFO not in kinds:
         return _fail("upn", "missing")
     try:
-        info = parse_client_info(_payload(parsed, KIND_LOGON_NAME))
         upn_info = parse_upn_dns_info(_payload(parsed, KIND_UPN_DNS_INFO))
     except ValueError as exc:
-        return _fail(getattr(exc, "stage", "client-info"), getattr(exc, "reason", "malformed"))
-    if not info["name"] or not upn_info["upn"]:
-        return _fail("client-info", "name is empty")
+        return _fail(getattr(exc, "stage", "upn"), getattr(exc, "reason", "malformed"))
+    if not upn_info["upn"]:
+        return _fail("upn", "upn is empty")
     if KIND_ATTRIBUTES in kinds:
         attributes = _payload(parsed, KIND_ATTRIBUTES)
         if len(attributes) < 4:
